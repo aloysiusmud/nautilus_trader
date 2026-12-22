@@ -40,11 +40,11 @@ use nautilus_common::{
             RequestBookSnapshot, RequestCustomData, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
             SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
-            SubscribeInstrument, SubscribeInstrumentStatus, SubscribeInstruments,
+            SubscribeInstrument, SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
             SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
             TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
             UnsubscribeCustomData, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeInstrument, UnsubscribeInstrumentStatus, UnsubscribeInstruments,
+            UnsubscribeInstrument, UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus, UnsubscribeInstruments,
             UnsubscribeMarkPrices, UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
@@ -109,6 +109,7 @@ pub struct DeribitDataClient {
     mark_price_subs: Arc<AtomicSet<InstrumentId>>,
     index_price_subs: Arc<AtomicSet<InstrumentId>>,
     option_greeks_subs: Arc<AtomicSet<InstrumentId>>,
+    instrument_close_subs: Arc<AtomicSet<InstrumentId>>,
     combo_leg_trade_subs: Arc<AtomicMap<InstrumentId, AHashMap<InstrumentId, usize>>>,
     clock: &'static AtomicTime,
 }
@@ -201,6 +202,7 @@ impl DeribitDataClient {
             mark_price_subs: Arc::new(AtomicSet::new()),
             index_price_subs: Arc::new(AtomicSet::new()),
             option_greeks_subs: Arc::new(AtomicSet::new()),
+            instrument_close_subs: Arc::new(AtomicSet::new()),
             combo_leg_trade_subs: Arc::new(AtomicMap::new()),
             clock,
         })
@@ -1450,6 +1452,83 @@ impl DataClient for DeribitDataClient {
                 }
             });
 
+            Ok(())
+        })
+    }
+
+    fn subscribe_instrument_close(
+        &mut self,
+        cmd: SubscribeInstrumentClose,
+    ) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let Some(InstrumentAny::CryptoOption(option)) =
+                self.instruments.get_cloned(&instrument_id)
+            else {
+                anyhow::bail!("Instrument close is supported only for cached options: {instrument_id}");
+            };
+
+            if self.instrument_close_subs.contains(&instrument_id) {
+                return Ok(());
+            }
+            self.instrument_close_subs.insert(instrument_id);
+
+            let http_client = self.http_client.clone();
+            let subs = Arc::clone(&self.instrument_close_subs);
+            let cancellation = self.command_tasks.cancellation_token();
+            let sender = self.data_sender.clone();
+            let clock = self.clock;
+
+            log::debug!("Subscribing to instrument close for {instrument_id}");
+
+            self.spawn_command(async move {
+                // Deribit publishes the delivery price shortly after expiry
+                const RETRY: Duration = Duration::from_secs(60);
+                let expiry = option.expiration_ns.as_u64();
+
+                loop {
+                    let now = clock.get_time_ns().as_u64();
+                    let wait = if now < expiry {
+                        Duration::from_nanos(expiry - now) + RETRY
+                    } else {
+                        Duration::ZERO
+                    };
+
+                    tokio::select! {
+                        () = cancellation.cancelled() => return,
+                        () = tokio::time::sleep(wait) => {}
+                    }
+
+                    if !subs.contains(&instrument_id) {
+                        return;
+                    }
+
+                    match http_client.request_option_close(&option).await {
+                        Ok(Some(close)) => {
+                            subs.remove(&instrument_id);
+                            Self::send_data(&sender, Data::InstrumentClose(close));
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(e) => log::warn!("Delivery price for {instrument_id} not read: {e}"),
+                    }
+
+                    tokio::select! {
+                        () = cancellation.cancelled() => return,
+                        () = tokio::time::sleep(RETRY) => {}
+                    }
+                }
+            });
+
+            Ok(())
+        })
+    }
+
+    fn unsubscribe_instrument_close(
+        &mut self,
+        cmd: &UnsubscribeInstrumentClose,
+    ) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            self.instrument_close_subs.remove(&instrument_id);
             Ok(())
         })
     }

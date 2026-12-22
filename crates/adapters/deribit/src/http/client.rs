@@ -1198,7 +1198,12 @@ impl DeribitHttpClient {
         Ok(delivery_qty.map(|signed_qty| OptionDelivery { close, signed_qty }))
     }
 
-    async fn request_option_close(
+    /// Returns the option's closing price from Deribit's delivery price, once delivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a request fails or the delivery definition differs from `option`.
+    pub async fn request_option_close(
         &self,
         option: &CryptoOption,
     ) -> anyhow::Result<Option<InstrumentClose>> {

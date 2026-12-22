@@ -27,6 +27,7 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, TradeTick},
     enums::{
         AccountType, AggressorSide, BookType, ExerciseStyle, InstrumentClass, OptionKind, OrderSide,
+        SettlementType,
     },
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol, TradeId},
@@ -391,6 +392,16 @@ fn parse_option_instrument(
         None => quote_currency,
     };
 
+    // Deribit options are cash settled at expiry. The perpetual of the same base and
+    // quote stands as underlying, so the matching engine has a price in the strike currency.
+    let underlying_symbol = if is_inverse {
+        format!("{}-PERPETUAL", instrument.base_currency)
+    } else {
+        format!("{}_{}-PERPETUAL", instrument.base_currency, settlement)
+    };
+    let underlying_instrument_id =
+        InstrumentId::new(Symbol::new(underlying_symbol), *DERIBIT_VENUE);
+
     let option = CryptoOption::builder()
         .instrument_id(instrument_id)
         .raw_symbol(instrument.instrument_name.into())
@@ -411,6 +422,8 @@ fn parse_option_instrument(
         .lot_size(min_trade_amount)
         .min_quantity(min_trade_amount)
         .exercise_style(ExerciseStyle::European)
+        .underlying_instrument_id(underlying_instrument_id)
+        .settlement_type(SettlementType::Cash)
         .ts_event(ts_event)
         .ts_init(ts_init)
         .build()?;
@@ -1289,9 +1302,12 @@ mod tests {
         );
         assert_eq!(option.raw_symbol(), Symbol::from("BTC-27DEC24-100000-C"));
         assert_eq!(option.underlying.code, "BTC");
-        assert_eq!(option.underlying_instrument_id, None);
+        assert_eq!(
+            option.underlying_instrument_id,
+            Some(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
+        );
         assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
-        assert_eq!(option.settlement_type, None);
+        assert_eq!(option.settlement_type, Some(SettlementType::Cash));
         assert_eq!(option.quote_currency.code, "BTC");
         assert_eq!(option.settlement_currency.code, "BTC");
         assert!(option.is_inverse);
