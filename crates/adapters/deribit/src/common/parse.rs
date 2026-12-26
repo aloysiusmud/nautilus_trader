@@ -15,6 +15,7 @@
 
 //! Parsing functions for Deribit API responses into Nautilus domain types.
 
+use ahash::AHashSet;
 use anyhow::Context;
 use indexmap::IndexMap;
 use nautilus_core::{
@@ -27,13 +28,13 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, TradeTick},
     enums::{
         AccountType, AggressorSide, BookType, ExerciseStyle, InstrumentClass, OptionKind,
-        OrderSide, PriceType,
+        OrderSide, PriceType, SettlementType,
     },
     events::AccountState,
     identifiers::{AccountId, InstrumentId, Symbol, TradeId},
     instruments::{
         CryptoFuture, CryptoFuturesSpread, CryptoOption, CryptoOptionSpread, CryptoPerpetual,
-        CurrencyPair, Instrument, any::InstrumentAny,
+        CurrencyPair, IndexInstrument, Instrument, any::InstrumentAny,
     },
     orderbook::OrderBook,
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
@@ -382,6 +383,14 @@ fn parse_option_instrument(
         None => quote_currency,
     };
 
+    // Deribit options are cash settled at expiry against the delivery price of their price
+    // index. The index instrument fed from Deribit's estimated expiration price stands as
+    // underlying, so the matching engine settles at Deribit's own estimate of that price.
+    let underlying_instrument_id = instrument
+        .price_index
+        .as_deref()
+        .map(expiration_price_instrument_id);
+
     let option = CryptoOption::builder()
         .instrument_id(instrument_id)
         .raw_symbol(instrument.instrument_name.into())
@@ -402,11 +411,103 @@ fn parse_option_instrument(
         .lot_size(min_trade_amount)
         .min_quantity(min_trade_amount)
         .exercise_style(ExerciseStyle::European)
+        .maybe_underlying_instrument_id(underlying_instrument_id)
+        .settlement_type(SettlementType::Cash)
         .ts_event(ts_event)
         .ts_init(ts_init)
         .build()?;
 
     Ok(InstrumentAny::CryptoOption(option))
+}
+
+/// The prefix of Deribit's channel of estimated expiration prices, which names the index
+/// instrument of each price index.
+pub const ESTIMATED_EXPIRATION_PRICE: &str = "estimated_expiration_price.";
+
+/// Returns the ID of the index instrument whose prices are Deribit's estimated expiration
+/// prices of a price index (for example `estimated_expiration_price.eth_usd.DERIBIT`).
+#[must_use]
+pub fn expiration_price_instrument_id(price_index: &str) -> InstrumentId {
+    InstrumentId::new(
+        Symbol::new(format!("{ESTIMATED_EXPIRATION_PRICE}{price_index}")),
+        *DERIBIT_VENUE,
+    )
+}
+
+/// Returns the price index whose estimated expiration prices an instrument ID names, if it
+/// names one.
+#[must_use]
+pub fn price_index_of_expiration_price(instrument_id: &InstrumentId) -> Option<&str> {
+    if instrument_id.venue != *DERIBIT_VENUE {
+        return None;
+    }
+    instrument_id
+        .symbol
+        .as_str()
+        .strip_prefix(ESTIMATED_EXPIRATION_PRICE)
+}
+
+/// Parses the index instrument of a price index, priced in the strike currency of the options
+/// that settle against it. Deribit publishes index prices to 2 decimal places.
+///
+/// # Errors
+///
+/// Returns an error if the instrument fails validation.
+pub fn parse_expiration_price_instrument(
+    price_index: &str,
+    currency: Currency,
+    ts_init: UnixNanos,
+    ts_event: UnixNanos,
+) -> anyhow::Result<InstrumentAny> {
+    let instrument_id = expiration_price_instrument_id(price_index);
+    let instrument = IndexInstrument::builder()
+        .instrument_id(instrument_id)
+        .raw_symbol(instrument_id.symbol)
+        .currency(currency)
+        .price_precision(2)
+        .size_precision(0)
+        .price_increment(Price::new(0.01, 2))
+        .size_increment(Quantity::new(1.0, 0))
+        .ts_event(ts_event)
+        .ts_init(ts_init)
+        .build()?;
+
+    Ok(InstrumentAny::IndexInstrument(instrument))
+}
+
+/// Returns the index instrument of each price index the options among the instruments settle
+/// against, once each.
+///
+/// # Errors
+///
+/// Returns an error if an index instrument fails validation.
+pub fn parse_expiration_price_instruments(
+    instruments: &[InstrumentAny],
+    ts_init: UnixNanos,
+    ts_event: UnixNanos,
+) -> anyhow::Result<Vec<InstrumentAny>> {
+    let mut seen = AHashSet::new();
+    let mut index_instruments = Vec::new();
+    for instrument in instruments {
+        let InstrumentAny::CryptoOption(option) = instrument else {
+            continue;
+        };
+        let Some(underlying_id) = option.underlying_instrument_id else {
+            continue;
+        };
+        let Some(price_index) = price_index_of_expiration_price(&underlying_id) else {
+            continue;
+        };
+        if seen.insert(underlying_id) {
+            index_instruments.push(parse_expiration_price_instrument(
+                price_index,
+                option.strike_currency,
+                ts_init,
+                ts_event,
+            )?);
+        }
+    }
+    Ok(index_instruments)
 }
 
 /// Parses a Deribit option combo into a [`CryptoOptionSpread`].
@@ -1368,9 +1469,14 @@ mod tests {
         );
         assert_eq!(option.raw_symbol(), Symbol::from("BTC-27DEC24-100000-C"));
         assert_eq!(option.underlying.code, "BTC");
-        assert_eq!(option.underlying_instrument_id, None);
+        assert_eq!(
+            option.underlying_instrument_id,
+            Some(InstrumentId::from(
+                "estimated_expiration_price.btc_usd.DERIBIT"
+            ))
+        );
         assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
-        assert_eq!(option.settlement_type, None);
+        assert_eq!(option.settlement_type, Some(SettlementType::Cash));
         assert_eq!(option.quote_currency.code, "BTC");
         assert_eq!(option.settlement_currency.code, "BTC");
         assert!(option.is_inverse);
@@ -1393,6 +1499,71 @@ mod tests {
         assert_eq!(option.lot_size, Quantity::from("0.1"));
     }
 
+
+    #[rstest]
+    fn test_options_settle_against_the_expiration_price_of_their_index() {
+        let json_data = load_test_json("http_get_instruments.json");
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
+            serde_json::from_str(&json_data).unwrap();
+        let instruments: Vec<InstrumentAny> = response
+            .result
+            .expect("Test data must have result")
+            .iter()
+            .filter_map(|i| {
+                parse_deribit_instrument_any(i, UnixNanos::default(), UnixNanos::default())
+                    .ok()
+                    .flatten()
+            })
+            .collect();
+
+        let index_instruments = parse_expiration_price_instruments(
+            &instruments,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        let option_underlyings: AHashSet<InstrumentId> = instruments
+            .iter()
+            .filter_map(|i| match i {
+                InstrumentAny::CryptoOption(option) => option.underlying_instrument_id,
+                _ => None,
+            })
+            .collect();
+        assert!(!index_instruments.is_empty());
+        assert_eq!(index_instruments.len(), option_underlyings.len());
+        for index_instrument in &index_instruments {
+            let InstrumentAny::IndexInstrument(index) = index_instrument else {
+                panic!("Expected IndexInstrument, was {index_instrument:?}");
+            };
+            assert!(option_underlyings.contains(&index.id));
+            assert!(price_index_of_expiration_price(&index.id).is_some());
+        }
+        let btc = index_instruments
+            .iter()
+            .find(|i| i.id() == InstrumentId::from("estimated_expiration_price.btc_usd.DERIBIT"))
+            .expect("BTC options settle against btc_usd");
+        assert_eq!(btc.quote_currency(), Currency::USD());
+        assert_eq!(btc.price_precision(), 2);
+    }
+
+    #[rstest]
+    fn test_price_index_of_expiration_price() {
+        assert_eq!(
+            price_index_of_expiration_price(&expiration_price_instrument_id("eth_usd")),
+            Some("eth_usd")
+        );
+        assert_eq!(
+            price_index_of_expiration_price(&InstrumentId::from("ETH-PERPETUAL.DERIBIT")),
+            None
+        );
+        assert_eq!(
+            price_index_of_expiration_price(&InstrumentId::from(
+                "estimated_expiration_price.eth_usd.BINANCE"
+            )),
+            None
+        );
+    }
     #[rstest]
     fn test_parse_account_state_with_positions() {
         let json_data = load_test_json("http_get_account_summaries.json");

@@ -100,7 +100,8 @@ use crate::{
         enums::DeribitEnvironment,
         parse::{
             ensure_supported_bar_price_type, extract_server_timestamp, parse_account_state,
-            parse_bars, parse_deribit_instrument_any, parse_order_book, parse_trade_tick,
+            parse_bars, parse_deribit_instrument_any, parse_expiration_price_instruments,
+            parse_order_book, parse_trade_tick, price_index_of_expiration_price,
             use_cost_for_bar_volume,
         },
         urls::get_http_base_url,
@@ -1099,6 +1100,11 @@ impl DeribitHttpClient {
             error_count
         );
 
+        // The options settle against index instruments Deribit does not list as instruments
+        let index_instruments =
+            parse_expiration_price_instruments(&instruments, ts_init, ts_event)?;
+        instruments.extend(index_instruments);
+
         Ok(instruments)
     }
 
@@ -1117,6 +1123,12 @@ impl DeribitHttpClient {
         &self,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<InstrumentAny> {
+        if let Some(price_index) = price_index_of_expiration_price(&instrument_id) {
+            anyhow::bail!(
+                "{instrument_id} is the index instrument of {price_index}: it comes with the options that settle against it"
+            );
+        }
+
         let params = GetInstrumentParams {
             instrument_name: instrument_id.symbol.to_string(),
         };

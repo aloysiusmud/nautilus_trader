@@ -78,7 +78,8 @@ use super::{
     },
     messages::{
         DeribitAuthResult, DeribitBookMsg, DeribitCancelAllByInstrumentParams, DeribitCancelParams,
-        DeribitChartMsg, DeribitEditParams, DeribitHeartbeatParams, DeribitInstrumentStateMsg,
+        DeribitChartMsg, DeribitEditParams, DeribitEstimatedExpirationPriceMsg,
+        DeribitHeartbeatParams, DeribitInstrumentStateMsg,
         DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOrderMsg, DeribitOrderParams,
         DeribitOrderResponse, DeribitPerpetualMsg, DeribitPortfolioMsg, DeribitQuoteMsg,
         DeribitSubscribeParams, DeribitTickerMsg, DeribitTradeMsg, DeribitUserTradeMsg,
@@ -88,7 +89,8 @@ use super::{
         OrderEventType, determine_order_event_type, parse_book_depth, parse_book_msg,
         parse_chart_msg, parse_deribit_order_type, parse_order_accepted_with_client_order_id,
         parse_order_canceled_with_client_order_id, parse_order_expired_with_client_order_id,
-        parse_order_updated_with_client_order_id, parse_perpetual_to_funding_rate, parse_quote_msg,
+        parse_estimated_expiration_price, parse_order_updated_with_client_order_id,
+        parse_perpetual_to_funding_rate, parse_quote_msg,
         parse_ticker_to_index_price, parse_ticker_to_mark_price, parse_ticker_to_option_greeks,
         parse_trades_data, parse_user_order_msg, parse_user_trade_msg, resolution_to_bar_type,
     },
@@ -2338,6 +2340,42 @@ impl DeribitWsFeedHandler {
                                 Err(e) => {
                                     log::warn!(
                                         "Failed to deserialize quote message: {e}, channel: {channel}"
+                                    );
+                                }
+                            }
+                        }
+                        DeribitWsChannel::EstimatedExpirationPrice => {
+                            match serde_json::from_str::<DeribitEstimatedExpirationPriceMsg>(
+                                data.get(),
+                            ) {
+                                Ok(msg) => {
+                                    let Some(instrument) =
+                                        instruments.get(&Ustr::from(channel.as_str()))
+                                    else {
+                                        return None;
+                                    };
+                                    if !self.index_price_subs.contains(&instrument.id()) {
+                                        return None;
+                                    }
+                                    match parse_estimated_expiration_price(
+                                        &msg, instrument, ts_init,
+                                    ) {
+                                        Ok(Some(index_price)) => {
+                                            return Some(NautilusWsMessage::Data(vec![
+                                                Data::IndexPrice(index_price),
+                                            ]));
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            log::warn!(
+                                                "Failed to parse estimated expiration price: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Failed to deserialize estimated expiration price: {e}"
                                     );
                                 }
                             }

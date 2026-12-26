@@ -79,6 +79,7 @@ use crate::{
         },
         parse::{
             bar_spec_to_resolution, ensure_supported_bar_price_type, parse_instrument_kind_currency,
+            price_index_of_expiration_price,
         },
     },
     config::DeribitDataClientConfig,
@@ -1436,7 +1437,11 @@ impl DataClient for DeribitDataClient {
                     return;
                 }
 
-                if let Err(e) = ws.subscribe_ticker(instrument_id, interval).await {
+                let result = match price_index_of_expiration_price(&instrument_id) {
+                    Some(price_index) => ws.subscribe_estimated_expiration_price(price_index).await,
+                    None => ws.subscribe_ticker(instrument_id, interval).await,
+                };
+                if let Err(e) = result {
                     log::error!("Failed to subscribe to index prices for {instrument_id}: {e}");
                 }
             });
@@ -1954,7 +1959,13 @@ impl DataClient for DeribitDataClient {
             );
 
             self.spawn_command(async move {
-                if let Err(e) = ws.unsubscribe_ticker(instrument_id, interval).await {
+                let result = match price_index_of_expiration_price(&instrument_id) {
+                    Some(price_index) => {
+                        ws.unsubscribe_estimated_expiration_price(price_index).await
+                    }
+                    None => ws.unsubscribe_ticker(instrument_id, interval).await,
+                };
+                if let Err(e) = result {
                     log::error!("Failed to unsubscribe from index prices for {instrument_id}: {e}");
                 }
             });

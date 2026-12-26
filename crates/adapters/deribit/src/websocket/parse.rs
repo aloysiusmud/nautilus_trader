@@ -48,8 +48,9 @@ use ustr::Ustr;
 use super::{
     enums::{DeribitBookAction, DeribitBookMsgType},
     messages::{
-        DeribitBookMsg, DeribitChartMsg, DeribitOrderMsg, DeribitPerpetualMsg, DeribitQuoteMsg,
-        DeribitTickerMsg, DeribitTradeMsg, DeribitUserTradeMsg,
+        DeribitBookMsg, DeribitChartMsg, DeribitEstimatedExpirationPriceMsg, DeribitOrderMsg,
+        DeribitPerpetualMsg, DeribitQuoteMsg, DeribitTickerMsg, DeribitTradeMsg,
+        DeribitUserTradeMsg,
     },
 };
 use crate::{common::parse::build_public_trade_id, http::models::DeribitPosition};
@@ -571,6 +572,34 @@ pub fn parse_ticker_to_index_price(
         ts_event,
         ts_init,
     ))
+}
+
+/// Parses a Deribit estimated expiration price into a Nautilus `IndexPriceUpdate` of the index
+/// instrument of its price index.
+///
+/// Returns `None` when the price is not marked estimated: Deribit then sends the current index
+/// price, and the index instrument keeps the last estimate, which options settle against.
+///
+/// # Errors
+///
+/// Returns an error if the price cannot be converted to the required precision.
+pub fn parse_estimated_expiration_price(
+    msg: &DeribitEstimatedExpirationPriceMsg,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Option<IndexPriceUpdate>> {
+    if !msg.is_estimated {
+        return Ok(None);
+    }
+    let value = Price::from_decimal_dp(msg.price, instrument.price_precision())?;
+    let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
+
+    Ok(Some(IndexPriceUpdate::new(
+        instrument.id(),
+        value,
+        ts_event,
+        ts_init,
+    )))
 }
 
 /// Parses a Deribit ticker message into a Nautilus `FundingRateUpdate`.
@@ -1414,7 +1443,10 @@ mod tests {
     use super::*;
     use crate::{
         common::{
-            parse::{parse_deribit_instrument_any, parse_portfolio_to_account_state},
+            parse::{
+                parse_deribit_instrument_any, parse_expiration_price_instrument,
+                parse_portfolio_to_account_state,
+            },
             testing::load_test_json,
         },
         http::models::{DeribitInstrument, DeribitJsonRpcResponse, DeribitPosition},
@@ -2185,6 +2217,43 @@ mod tests {
         assert_eq!(
             index_price.ts_event,
             UnixNanos::new(1_765_541_474_086_000_000)
+        );
+    }
+
+    // Messages of `estimated_expiration_price.eth_usd` as Deribit sent them around the
+    // 2026-12-25 08:00 UTC expiry, whose delivery price was 1572.2
+    #[rstest]
+    #[case::last_estimate(
+        r#"{"seconds":4,"timestamp":1798185596052,"price":1572.2,"is_estimated":true,"left_ticks":1,"total_ticks":450}"#,
+        Some(1572.2)
+    )]
+    #[case::at_expiry(
+        r#"{"seconds":0,"timestamp":1798185600090,"price":1572.2,"is_estimated":false}"#,
+        None
+    )]
+    #[case::index_after_expiry(
+        r#"{"seconds":86384,"timestamp":1798185616266,"price":1576.87,"is_estimated":false}"#,
+        None
+    )]
+    fn test_parse_estimated_expiration_price(#[case] data: &str, #[case] expected: Option<f64>) {
+        let instrument = parse_expiration_price_instrument(
+            "eth_usd",
+            Currency::USD(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let msg: DeribitEstimatedExpirationPriceMsg = serde_json::from_str(data).unwrap();
+
+        let index_price =
+            parse_estimated_expiration_price(&msg, &instrument, UnixNanos::default()).unwrap();
+
+        assert_eq!(
+            index_price.map(|update| (update.instrument_id, update.value)),
+            expected.map(|price| (
+                InstrumentId::from("estimated_expiration_price.eth_usd.DERIBIT"),
+                instrument.make_price(price)
+            ))
         );
     }
 

@@ -1568,6 +1568,34 @@ impl DeribitWebSocketClient {
         self.send_unsubscribe(vec![channel]).await
     }
 
+    /// Subscribes to Deribit's estimated expiration prices of a price index.
+    ///
+    /// Channel format: `estimated_expiration_price.{index_name}`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if subscription fails.
+    pub async fn subscribe_estimated_expiration_price(
+        &self,
+        index_name: &str,
+    ) -> DeribitWsResult<()> {
+        let channel = DeribitWsChannel::EstimatedExpirationPrice.format_channel(index_name, None);
+        self.send_subscribe(vec![channel]).await
+    }
+
+    /// Unsubscribes from Deribit's estimated expiration prices of a price index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if unsubscription fails.
+    pub async fn unsubscribe_estimated_expiration_price(
+        &self,
+        index_name: &str,
+    ) -> DeribitWsResult<()> {
+        let channel = DeribitWsChannel::EstimatedExpirationPrice.format_channel(index_name, None);
+        self.send_unsubscribe(vec![channel]).await
+    }
+
     /// Subscribes to perpetual interest rates updates.
     ///
     /// Channel format: `perpetual.{instrument_name}.{interval}`

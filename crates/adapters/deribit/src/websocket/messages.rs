@@ -458,6 +458,23 @@ pub struct DeribitVolatilityIndexMsg {
     pub index_name: String,
 }
 
+/// Estimated expiration price from the `estimated_expiration_price.{index_name}` channel.
+///
+/// Near an expiry Deribit sends its running estimate of the delivery price, marked estimated;
+/// otherwise it sends the current index price, marked not estimated.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeribitEstimatedExpirationPriceMsg {
+    /// Timestamp in milliseconds since Unix epoch.
+    pub timestamp: u64,
+    /// The estimated expiration price, or the index price when not estimated.
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    pub price: Decimal,
+    /// Whether the price is Deribit's estimate of the delivery price.
+    pub is_estimated: bool,
+    /// Seconds left until the expiry the price is for.
+    pub seconds: u64,
+}
+
 /// Chart/OHLC bar data from chart.trades.{instrument}.{resolution} channel.
 ///
 /// Sent via the `chart.trades.{instrument_name}.{resolution}` channel.
